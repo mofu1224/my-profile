@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    name: static site checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: JavaScript syntax
+        run: node --check main.js
+      - name: HTML structure and local references
+        shell: python
+        run: |
+          import re
+          import sys
+          from html.parser import HTMLParser
+          from pathlib import Path
+
+          VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+          # HTML5 lets these end tags be omitted; they close implicitly.
+          OPTIONAL_END = {"body", "caption", "colgroup", "dd", "dt", "head", "html", "li", "optgroup",
+                          "option", "p", "rp", "rt", "tbody", "td", "tfoot", "th", "thead", "tr"}
+          ROOT = Path.cwd()
+          errors = []
+
+          class Checker(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.stack = []
+                  self.ids = set()
+                  self.anchors = []
+
+              def handle_starttag(self, tag, attrs):
+                  values = dict(attrs)
+                  if values.get("id"):
+                      if values["id"] in self.ids:
+                          errors.append(f"duplicate id: {values['id']}")
+                      self.ids.add(values["id"])
+                  for key in ("href", "src"):
+                      target = (values.get(key) or "").strip()
+                      if target.startswith("#") and len(target) > 1:
+                          self.anchors.append(target[1:])
+                      elif target and not re.match(r"^([a-z][a-z0-9+.-]*:|//|#)", target, re.I):
+                          local = target.split("?")[0].split("#")[0]
+                          # Root-relative references resolve from the site root (the checkout).
+                          path = ROOT / local.lstrip("/") if local.startswith("/") else ROOT / local
+                          if not path.is_file():
+                              errors.append(f"missing local file: {target}")
+                  if tag not in VOID:
+                      self.stack.append((tag, self.getpos()[0]))
+
+              def handle_startendtag(self, tag, attrs):
+                  self.handle_starttag(tag, attrs)
+                  if tag not in VOID and self.stack and self.stack[-1][0] == tag:
+                      self.stack.pop()
+
+              def handle_endtag(self, tag):
+                  if tag in VOID:
+                      return
+                  if not any(open_tag == tag for open_tag, _ in self.stack):
+                      errors.append(f"unexpected </{tag}> at line {self.getpos()[0]}")
+                      return
+                  while self.stack[-1][0] != tag:
+                      open_tag, line = self.stack.pop()
+                      if open_tag not in OPTIONAL_END:
+                          errors.append(f"<{open_tag}> from line {line} closed by </{tag}>")
+                  self.stack.pop()
+
+          checker = Checker()
+          html = Path("index.html").read_text(encoding="utf-8")
+          checker.feed(html)
+          checker.close()
+          errors += [f"unclosed <{tag}> from line {line}" for tag, line in checker.stack if tag not in OPTIONAL_END]
+          for anchor in checker.anchors:
+              if anchor not in checker.ids:
+                  errors.append(f"broken in-page link: #{anchor}")
+          css = Path("style.css").read_text(encoding="utf-8")
+          # Count braces outside comments and quoted strings only.
+          code = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+          code = re.sub(r'"(?:\\.|[^"\\])*"|' + r"'(?:\\.|[^'\\])*'", "", code)
+          depth = 0
+          for char in code:
+              depth += {"{": 1, "}": -1}.get(char, 0)
+              if depth < 0:
+                  break
+          if depth != 0:
+              errors.append("style.css has unbalanced braces")
+          for error in errors:
+              print(f"::error::{error}")
+          sys.exit(1 if errors else 0)
+
+  ci-gate:
+    name: CI Gate
+    if: always()
+    needs: [site]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify required jobs
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Required job results: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != "success" ]; then
+              exit 1
+            fi
+          done
