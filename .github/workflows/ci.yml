@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    name: static site checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: JavaScript syntax
+        run: node --check main.js
+      - name: HTML structure and local references
+        shell: python
+        run: |
+          import re
+          import sys
+          from html.parser import HTMLParser
+          from pathlib import Path
+
+          VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+          errors = []
+
+          class Checker(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.stack = []
+                  self.ids = set()
+
+              def handle_starttag(self, tag, attrs):
+                  values = dict(attrs)
+                  if values.get("id"):
+                      if values["id"] in self.ids:
+                          errors.append(f"duplicate id: {values['id']}")
+                      self.ids.add(values["id"])
+                  for key in ("href", "src"):
+                      target = values.get(key) or ""
+                      if target and not re.match(r"^(https?:|data:|mailto:|#)", target):
+                          if not Path(target.split("?")[0].split("#")[0]).is_file():
+                              errors.append(f"missing local file: {target}")
+                  if tag not in VOID:
+                      self.stack.append((tag, self.getpos()[0]))
+
+              def handle_endtag(self, tag):
+                  if not self.stack or self.stack[-1][0] != tag:
+                      errors.append(f"unexpected </{tag}> at line {self.getpos()[0]}")
+                      return
+                  self.stack.pop()
+
+          checker = Checker()
+          html = Path("index.html").read_text(encoding="utf-8")
+          checker.feed(html)
+          checker.close()
+          errors += [f"unclosed <{tag}> from line {line}" for tag, line in checker.stack]
+          for anchor in re.findall(r'href="#([^"]+)"', html):
+              if anchor not in checker.ids:
+                  errors.append(f"broken in-page link: #{anchor}")
+          css = Path("style.css").read_text(encoding="utf-8")
+          if css.count("{") != css.count("}"):
+              errors.append("style.css has unbalanced braces")
+          for error in errors:
+              print(f"::error::{error}")
+          sys.exit(1 if errors else 0)
+
+  ci-gate:
+    name: CI Gate
+    if: always()
+    needs: [site]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify required jobs
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Required job results: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != "success" ]; then
+              exit 1
+            fi
+          done
